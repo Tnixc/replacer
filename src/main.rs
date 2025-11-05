@@ -1,10 +1,13 @@
 use color_print::cprintln;
+use rayon::prelude::*;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use walkdir::WalkDir;
 mod args;
 
 #[derive(Debug, Deserialize)]
@@ -131,16 +134,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => return Ok(()),
     };
 
+    // Configure rayon thread pool with limited parallelism to prevent "too many open files"
+    // Use a conservative limit: typically systems allow 1024 open files, we use max 64 threads
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(num_cpus())
+        .build_global()
+        .unwrap();
+
     match matches.get_one::<String>("target") {
         Some(target) => {
-            if Path::new(target).is_dir() {
-                recursive_file(
-                    &PathBuf::from(target),
-                    &replacements,
-                    &config.ignore,
-                    &ignore_patterns,
-                );
-            } else if Path::new(target).is_file() {
+            let target_path = Path::new(target);
+            if target_path.is_dir() {
+                // Wrap shared data in Arc for thread-safe sharing
+                let replacements = Arc::new(replacements);
+                let ignore = Arc::new(config.ignore);
+                let ignore_patterns = Arc::new(ignore_patterns);
+
+                process_directory(target_path, &replacements, &ignore, &ignore_patterns);
+            } else if target_path.is_file() {
                 op(
                     &PathBuf::from(target),
                     &replacements,
@@ -172,33 +183,118 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn recursive_file(
-    path: &PathBuf,
-    replacements: &[Replacement],
-    ignore: &[String],
-    ignore_patterns: &[Regex],
+/// Determine optimal number of threads based on CPU count
+/// Cap at 64 to prevent file descriptor exhaustion
+fn num_cpus() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(64))
+        .unwrap_or(8)
+}
+
+/// Check if a path should be ignored based on ignore list and patterns
+fn should_ignore(path: &Path, ignore: &[String], ignore_patterns: &[Regex]) -> bool {
+    if let Some(file_name) = path.file_name() {
+        let file_name_str = file_name.to_string_lossy();
+
+        // Check exact matches
+        if ignore.contains(&file_name_str.to_string()) {
+            return true;
+        }
+
+        // Check glob patterns
+        if ignore_patterns
+            .iter()
+            .any(|pattern| pattern.is_match(&file_name_str))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Process a directory using parallel iteration with walkdir
+fn process_directory(
+    path: &Path,
+    replacements: &Arc<Vec<Replacement>>,
+    ignore: &Arc<Vec<String>>,
+    ignore_patterns: &Arc<Vec<Regex>>,
 ) {
-    if ignore.contains(
-        &path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string(),
-    ) {
+    // Collect all file paths first (fast operation)
+    let files: Vec<PathBuf> = WalkDir::new(path)
+        .into_iter()
+        .filter_entry(|e| {
+            // Filter directories during traversal for efficiency
+            let path = e.path();
+            !should_ignore(path, ignore, ignore_patterns)
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().to_path_buf())
+        .collect();
+
+    // Process files in parallel with controlled concurrency
+    files.par_iter().for_each(|file| {
+        op_arc(file, replacements, ignore, ignore_patterns);
+    });
+}
+
+/// Process a single file with Arc-wrapped data (for parallel processing)
+fn op_arc(
+    file: &PathBuf,
+    reqs: &Arc<Vec<Replacement>>,
+    ignore: &Arc<Vec<String>>,
+    ignore_patterns: &Arc<Vec<Regex>>,
+) {
+    let file_name = file.file_name().unwrap().to_string_lossy();
+
+    if ignore.contains(&file_name.to_string())
+        || ignore_patterns
+            .iter()
+            .any(|pattern| pattern.is_match(&file_name))
+    {
         return;
     }
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                recursive_file(&path, replacements, ignore, ignore_patterns);
-            } else if path.is_file() {
-                op(&path, replacements, ignore, ignore_patterns);
+
+    if !file.is_file() {
+        cprintln!("<b><r>Error</></>: Operation failed at {}.", file.display());
+        return;
+    }
+
+    match fs::read_to_string(file) {
+        Ok(text) => {
+            let mut modified_text = text.clone();
+            for req in reqs.iter() {
+                modified_text = req.from.replace_all(&modified_text, &req.to).to_string();
+            }
+
+            if text != modified_text {
+                if let Err(e) = fs::write(file, modified_text) {
+                    cprintln!(
+                        "<b><r>Error</></>: Failed to write to {}: {}",
+                        file.display(),
+                        e
+                    );
+                } else {
+                    cprintln!("<b><g>Replaced</></>: {:?}", file);
+                }
+            } else {
+                cprintln!("<b><y>No change</></>: {:?}", file);
+            }
+        }
+        Err(e) => {
+            // Only report errors that are not "not a text file" errors
+            if e.kind() != std::io::ErrorKind::InvalidData {
+                cprintln!(
+                    "<b><r>Error</></>: Failed to read {}: {}",
+                    file.display(),
+                    e
+                );
             }
         }
     }
 }
 
+/// Process a single file (for non-parallel processing)
 fn op(file: &PathBuf, reqs: &[Replacement], ignore: &[String], ignore_patterns: &[Regex]) {
     let file_name = file.file_name().unwrap().to_string_lossy();
 
@@ -216,34 +312,36 @@ fn op(file: &PathBuf, reqs: &[Replacement], ignore: &[String], ignore_patterns: 
     }
 
     match fs::read_to_string(file) {
-        Ok(mut text) => {
-            let old = text.clone();
+        Ok(text) => {
+            let mut modified_text = text.clone();
             for req in reqs {
-                text = req.from.replace_all(&text, &req.to).to_string();
+                modified_text = req.from.replace_all(&modified_text, &req.to).to_string();
             }
-            let mut replaced = false;
-            if old != text {
-                replaced = true;
+
+            if text != modified_text {
+                if let Err(e) = fs::write(file, modified_text) {
+                    cprintln!(
+                        "<b><r>Error</></>: Failed to write to {}: {}",
+                        file.display(),
+                        e
+                    );
+                } else {
+                    cprintln!("<b><g>Replaced</></>: {:?}", file);
+                }
+            } else {
+                cprintln!("<b><y>No change</></>: {:?}", file);
             }
-            if let Err(e) = fs::write(file, text) {
+        }
+        Err(e) => {
+            // Only report errors that are not "not a text file" errors
+            if e.kind() != std::io::ErrorKind::InvalidData {
                 cprintln!(
-                    "<b><r>Error</></>: Failed to write to {}: {}",
+                    "<b><r>Error</></>: Failed to read {}: {}",
                     file.display(),
                     e
                 );
-            } else {
-                if replaced {
-                    cprintln!("<b><g>Replaced</></>: {:?}", file);
-                } else {
-                    cprintln!("<b><y>No change</></>: {:?}", file);
-                }
             }
         }
-        Err(e) => cprintln!(
-            "<b><r>Error</></>: Failed to read {}: {}",
-            file.display(),
-            e
-        ),
     }
 }
 
